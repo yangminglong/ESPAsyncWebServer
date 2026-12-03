@@ -127,18 +127,41 @@ static size_t webSocketSendFrame(AsyncClient *client, bool final, uint8_t opcode
  * Control Frame
  */
 
+/**
+ * Like webSocketSendFrame(), but reports whether the frame was actually written (in full).
+ * A control frame that is only booked as "sent" without reaching the wire corrupts the ack
+ * accounting in _onAck() and can stall the send queue permanently.
+ */
+static bool webSocketSendFrameChecked(AsyncClient *client, bool final, uint8_t opcode, bool mask, uint8_t *data, size_t len){
+  if(!client || !client->canSend()) return false;
+  size_t headLen = webSocketHeaderLength(mask, len);
+  if(client->space() < headLen + len) return false;
+  uint8_t mbuf[4];
+  if(webSocketSendFrameHeader(client, final, opcode, mask ? mbuf : nullptr, len) != headLen) return false;
+  if(len){
+    if(mask){
+      for(size_t i=0;i<len;i++) data[i] = data[i] ^ mbuf[i%4];
+    }
+    client->add((const char *)data, len);
+  }
+  client->send();
+  return true;
+}
+
 class AsyncWebSocketControl {
   private:
     uint8_t _opcode;
     DynamicBuffer _buf;
     bool _mask;
     bool _finished;
+    size_t _acked;
   public:
     AsyncWebSocketControl(uint8_t opcode, DynamicBuffer buf, bool mask=false)
       :_opcode(opcode)
       ,_buf(std::move(buf))
       ,_mask(_buf.size() && mask)
       ,_finished(false)
+      ,_acked(0)
       {}
 
     AsyncWebSocketControl(uint8_t opcode, const void *data=NULL, size_t len=0, bool mask=false)
@@ -148,10 +171,20 @@ class AsyncWebSocketControl {
     ~AsyncWebSocketControl(){}
     bool finished() const { return _finished; }
     uint8_t opcode(){ return _opcode; }
-    uint8_t len(){ return _buf.size() + 2; }
+    uint8_t len() const { return _buf.size() + 2; }
+    /** Bytes of this frame not acknowledged yet (0 = fully acked). */
+    size_t pending() const { size_t l = len(); return _acked >= l ? 0 : l - _acked; }
+    void ack(size_t len){ _acked += len; }
     size_t send(AsyncClient *client){
+      if(_finished) return 0;
+      // Only mark the frame as sent once it really made it onto the wire: _onAck() credits
+      // control-frame bytes against the TCP ack stream. A frame that was never written would
+      // consume 2 bytes of the next message's ack; that message then never reaches
+      // _acked == _ack, its queue stalls - and live frames and JSON replies stall with it
+      // (deadlock, reproducible on the device).
+      if(!webSocketSendFrameChecked(client, true, _opcode & 0x0F, _mask, reinterpret_cast<uint8_t*>(_buf.data()), _buf.size())) return 0;
       _finished = true;
-      return webSocketSendFrame(client, true, _opcode & 0x0F, _mask, reinterpret_cast<uint8_t*>(_buf.data()), _buf.size());
+      return _buf.size();
     }
 };
 
@@ -410,14 +443,22 @@ void AsyncWebSocketClient::_onAck(size_t len, uint32_t time){
   if(!_controlQueue.isEmpty()){
     auto head = _controlQueue.front();
     if(head->finished()){
-      len -= head->len();
-      if(_status == WS_DISCONNECTING && head->opcode() == WS_DISCONNECT){
+      // Only credit the bytes that were really acknowledged. An ack can be shorter than the
+      // control frame; the frame then stays at the front until the rest is confirmed, instead
+      // of eating bytes of a queued message and permanently shortening its ack target.
+      size_t pending = head->pending();
+      size_t used = len < pending ? len : pending;
+      head->ack(used);
+      len -= used;
+      if(!head->pending()){
+        if(_status == WS_DISCONNECTING && head->opcode() == WS_DISCONNECT){
+          _controlQueue.remove(head);
+          _status = WS_DISCONNECTED;
+          _client->close(true);
+          return;
+        }
         _controlQueue.remove(head);
-        _status = WS_DISCONNECTED;
-        _client->close(true);
-        return;
       }
-      _controlQueue.remove(head);
     }
   }
   if(len && !_messageQueue.isEmpty()){
